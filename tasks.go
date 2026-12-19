@@ -35,12 +35,27 @@ const (
 	// spamRecheckPageSize is the ListCommentsForModeration page size used
 	// while enumerating comments for a spam re-check.
 	spamRecheckPageSize = 200
-	// spamRecheckMaxComments bounds a single spam_recheck run.
-	spamRecheckMaxComments = 20000
-	// spamRecheckWorkers is how many spam checks run concurrently in one
-	// re-check pass. Each check is a separate LLM call.
-	spamRecheckWorkers = 4
+	// defaultSpamRecheckMaxComments is the default bound on how many comments
+	// a single spam_recheck task processes (Config.SpamRecheckBatchLimit).
+	defaultSpamRecheckMaxComments = 1000
+	// defaultSpamRecheckWorkers is the default number of concurrent LLM spam
+	// checks per task (Config.SpamRecheckConcurrency).
+	defaultSpamRecheckWorkers = 4
 )
+
+func (s *service) spamRecheckBatchLimit() int {
+	if s.cfg.SpamRecheckBatchLimit > 0 {
+		return s.cfg.SpamRecheckBatchLimit
+	}
+	return defaultSpamRecheckMaxComments
+}
+
+func (s *service) spamRecheckWorkers() int {
+	if s.cfg.SpamRecheckConcurrency > 0 {
+		return s.cfg.SpamRecheckConcurrency
+	}
+	return defaultSpamRecheckWorkers
+}
 
 // ---------------------------------------------------------------------------
 // Task runner
@@ -386,14 +401,14 @@ func (s *service) processSpamRecheck(ctx context.Context, task *Task) error {
 		eligible = append(eligible, comments...)
 	}
 
-	if len(eligible) > spamRecheckMaxComments {
-		log.Printf("tasks: spam-recheck truncating candidates %d -> %d", len(eligible), spamRecheckMaxComments)
-		eligible = eligible[:spamRecheckMaxComments]
+	if limit := s.spamRecheckBatchLimit(); len(eligible) > limit {
+		log.Printf("tasks: spam-recheck truncating candidates %d -> %d", len(eligible), limit)
+		eligible = eligible[:limit]
 	}
 
 	var checked int32
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, spamRecheckWorkers)
+	sem := make(chan struct{}, s.spamRecheckWorkers())
 	for _, comment := range eligible {
 		wg.Add(1)
 		sem <- struct{}{}

@@ -39,6 +39,12 @@ type Config struct {
 	TemplatesDir string
 	// ListAll disables pagination and displays every published post on a single page.
 	ListAll bool
+	// SpamRecheckBatchLimit bounds how many comments a single spam_recheck
+	// task processes. Zero means the default limit (1000).
+	SpamRecheckBatchLimit int
+	// SpamRecheckConcurrency is how many spam checks a single spam_recheck
+	// task runs concurrently. Zero means the default (4).
+	SpamRecheckConcurrency int
 	// Optional metadata used for WXR export/import.
 	SiteTitle                string
 	SiteDescription          string
