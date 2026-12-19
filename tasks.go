@@ -13,6 +13,8 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/smhanov/llmhub"
@@ -34,7 +36,10 @@ const (
 	// while enumerating comments for a spam re-check.
 	spamRecheckPageSize = 200
 	// spamRecheckMaxComments bounds a single spam_recheck run.
-	spamRecheckMaxComments = 1000
+	spamRecheckMaxComments = 20000
+	// spamRecheckWorkers is how many spam checks run concurrently in one
+	// re-check pass. Each check is a separate LLM call.
+	spamRecheckWorkers = 4
 )
 
 // ---------------------------------------------------------------------------
@@ -194,7 +199,18 @@ func (s *service) queuePostProcessing(reason string) {
 }
 
 func (s *service) queueSpamRecheck(reason string) {
-	payload, _ := json.Marshal(map[string]string{"reason": reason})
+	s.enqueueSpamRecheck(reason, false)
+}
+
+// queueSpamRecheckForce queues a re-check of every approved and pending
+// comment, including ones that already carry a clean spam stamp. Use this to
+// re-validate comments after fixing the AI provider or classifier.
+func (s *service) queueSpamRecheckForce(reason string) string {
+	return s.enqueueSpamRecheck(reason, true)
+}
+
+func (s *service) enqueueSpamRecheck(reason string, force bool) string {
+	payload, _ := json.Marshal(map[string]any{"reason": reason, "force": force})
 	task := Task{
 		ID:       generateID(),
 		TaskType: TaskTypeSpamRecheck,
@@ -204,9 +220,10 @@ func (s *service) queueSpamRecheck(reason string) {
 	}
 	if err := s.store.CreateTask(context.Background(), &task); err != nil {
 		log.Printf("tasks: queue spam recheck reason=%s: %v", reason, err)
-		return
+		return ""
 	}
 	s.tasks.nudge()
+	return task.ID
 }
 
 func (s *service) queueImageImport(baseSiteURL string, postIDs []string) {
@@ -336,6 +353,7 @@ func (s *service) processPostProcessing(ctx context.Context, task *Task) error {
 func (s *service) processSpamRecheck(ctx context.Context, task *Task) error {
 	var payload struct {
 		Reason string `json:"reason"`
+		Force  bool   `json:"force"`
 	}
 	_ = json.Unmarshal([]byte(task.Payload), &payload)
 
@@ -350,8 +368,9 @@ func (s *service) processSpamRecheck(ctx context.Context, task *Task) error {
 	}
 
 	log.Printf(
-		"tasks: spam-recheck start reason=%s provider=%s model=%s",
+		"tasks: spam-recheck start reason=%s force=%t provider=%s model=%s",
 		strings.TrimSpace(payload.Reason),
+		payload.Force,
 		strings.ToLower(strings.TrimSpace(provider.Provider)),
 		strings.TrimSpace(provider.Model),
 	)
@@ -360,31 +379,45 @@ func (s *service) processSpamRecheck(ctx context.Context, task *Task) error {
 	// pagination mid-pass (status changes move comments between filters).
 	var eligible []Comment
 	for _, status := range []string{"approved", "pending"} {
-		comments, err := s.collectSpamRecheckCandidates(ctx, status)
+		comments, err := s.collectSpamRecheckCandidates(ctx, status, payload.Force)
 		if err != nil {
 			return fmt.Errorf("list comments status=%s: %w", status, err)
 		}
 		eligible = append(eligible, comments...)
 	}
 
-	checked := 0
-	for _, comment := range eligible {
-		if checked >= spamRecheckMaxComments {
-			log.Printf("tasks: spam-recheck stopped at cap max=%d", spamRecheckMaxComments)
-			break
-		}
-		checked++
-		s.recheckCommentSpam(ctx, comment)
+	if len(eligible) > spamRecheckMaxComments {
+		log.Printf("tasks: spam-recheck truncating candidates %d -> %d", len(eligible), spamRecheckMaxComments)
+		eligible = eligible[:spamRecheckMaxComments]
 	}
 
-	log.Printf("tasks: spam-recheck done checked=%d", checked)
+	var checked int32
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, spamRecheckWorkers)
+	for _, comment := range eligible {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c Comment) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.recheckCommentSpam(ctx, c)
+			n := atomic.AddInt32(&checked, 1)
+			if n%100 == 0 {
+				log.Printf("tasks: spam-recheck progress checked=%d/%d", n, len(eligible))
+			}
+		}(comment)
+	}
+	wg.Wait()
+
+	log.Printf("tasks: spam-recheck done checked=%d", atomic.LoadInt32(&checked))
 	return nil
 }
 
 // collectSpamRecheckCandidates pages through comments with the given status
 // and returns those that still need a spam check. Pending comments are always
-// eligible; approved comments must satisfy commentNeedsSpamCheck.
-func (s *service) collectSpamRecheckCandidates(ctx context.Context, status string) ([]Comment, error) {
+// eligible; approved comments must satisfy commentNeedsSpamCheck unless force
+// is set, in which case every approved comment is returned.
+func (s *service) collectSpamRecheckCandidates(ctx context.Context, status string, force bool) ([]Comment, error) {
 	var eligible []Comment
 	offset := 0
 	for {
@@ -393,7 +426,7 @@ func (s *service) collectSpamRecheckCandidates(ctx context.Context, status strin
 			return nil, err
 		}
 		for _, admin := range comments {
-			if status == "approved" && !commentNeedsSpamCheck(admin.Comment) {
+			if status == "approved" && !force && !commentNeedsSpamCheck(admin.Comment) {
 				continue
 			}
 			eligible = append(eligible, admin.Comment)

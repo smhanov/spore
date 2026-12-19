@@ -24,6 +24,7 @@ func (s *service) mountAdminRoutes(r chi.Router) {
 		r.Put("/settings", s.handleAdminUpdateBlogSettings)
 
 		r.Get("/comments", s.handleAdminListComments)
+		r.Post("/comments/spam-rescan", s.handleAdminSpamRescan)
 		r.Put("/comments/{id}/status", s.handleAdminUpdateCommentStatus)
 		r.Delete("/comments/{id}", s.handleAdminDeleteComment)
 

@@ -358,6 +358,10 @@ type commentSpamResult struct {
 	Reason string `json:"reason"`
 }
 
+// spamCheckTimeout bounds one spam-classification LLM call. Thinking models
+// routinely take several seconds, so keep it generous.
+const spamCheckTimeout = 60 * time.Second
+
 var (
 	markdownCodeBlockRe  = regexp.MustCompile("(?s)```.*?```")
 	markdownInlineCodeRe = regexp.MustCompile("`[^`]*`")
@@ -407,7 +411,7 @@ func (s *service) checkCommentSpam(ctx context.Context, comment Comment, post Po
 	}
 
 	prompt := buildCommentSpamPrompt(comment, post)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, spamCheckTimeout)
 	defer cancel()
 
 	start := time.Now()
@@ -424,7 +428,11 @@ func (s *service) checkCommentSpam(ctx context.Context, comment Comment, post Po
 	}
 	log.Printf("ai spam-check done comment_id=%s duration=%s", comment.ID, time.Since(start))
 
-	spam, reason := parseCommentSpamResponse(resp.Text())
+	spam, reason, err := parseCommentSpamResponse(resp.Text())
+	if err != nil {
+		log.Printf("ai spam-check unparseable comment_id=%s duration=%s err=%v", comment.ID, time.Since(start), err)
+		return false, "", err
+	}
 	return spam, reason, nil
 }
 
@@ -504,32 +512,57 @@ func markdownToPlainText(markdown string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(text), " "))
 }
 
-func parseCommentSpamResponse(text string) (bool, string) {
+func parseCommentSpamResponse(text string) (bool, string, error) {
 	trimmed := stripThinkTags(text)
 	if trimmed == "" {
-		return false, ""
+		return false, "", fmt.Errorf("empty spam-check reply")
 	}
 
-	normalized := strings.ToLower(strings.TrimSpace(trimmed))
-	if normalized == "spam" {
-		return true, ""
+	// JSON payload: {"spam": true, "reason": "..."} (bare or embedded).
+	parseJSON := func(raw string) (bool, string, bool) {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) != nil {
+			return false, "", false
+		}
+		value, ok := obj["spam"]
+		if !ok {
+			return false, "", false
+		}
+		spam, ok := value.(bool)
+		if !ok {
+			return false, "", false
+		}
+		reason, _ := obj["reason"].(string)
+		return spam, strings.TrimSpace(reason), true
 	}
-	if normalized == "not-spam" || normalized == "not spam" {
-		return false, ""
+	if spam, reason, ok := parseJSON(trimmed); ok {
+		return spam, reason, nil
 	}
-
-	var payload commentSpamResult
-	if json.Unmarshal([]byte(trimmed), &payload) == nil {
-		return payload.Spam, strings.TrimSpace(payload.Reason)
-	}
-
 	if obj, ok := extractJSONObject(trimmed); ok {
-		if json.Unmarshal([]byte(obj), &payload) == nil {
-			return payload.Spam, strings.TrimSpace(payload.Reason)
+		if spam, reason, ok := parseJSON(obj); ok {
+			return spam, reason, nil
 		}
 	}
 
-	return false, ""
+	// Plain verdict, tolerant of punctuation, markdown emphasis and stray
+	// leading/trailing text (thinking models sometimes wrap the one word).
+	normalized := strings.ToLower(strings.TrimSpace(trimmed))
+	normalized = strings.Trim(normalized, " 	\r\n.。!*_`\"'“”‘’")
+	normalized = strings.Join(strings.Fields(normalized), " ")
+	if normalized == "spam" {
+		return true, "", nil
+	}
+	if normalized == "not-spam" || normalized == "not spam" {
+		return false, "", nil
+	}
+	if strings.Contains(normalized, "not-spam") || strings.Contains(normalized, "not spam") {
+		return false, "", nil
+	}
+	if strings.Contains(normalized, "spam") && len(normalized) <= 120 {
+		return true, "", nil
+	}
+
+	return false, "", fmt.Errorf("unrecognized spam-check reply: %q", trimToLength(trimmed, 120))
 }
 
 // generatePostTags asynchronously generates tags for a post using the dumb AI.

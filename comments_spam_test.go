@@ -436,3 +436,105 @@ func TestAdminAISettingsSaveQueuesSpamRecheck(t *testing.T) {
 		t.Fatalf("expected a queued %s task, got types %v", TaskTypePostProcessing, found)
 	}
 }
+
+func TestParseCommentSpamResponse(t *testing.T) {
+	cases := []struct {
+		name     string
+		text     string
+		wantSpam bool
+		wantErr  bool
+	}{
+		{"plain spam", "spam", true, false},
+		{"plain not-spam", "not-spam", false, false},
+		{"spaces", "\n\n  not-spam  \n", false, false},
+		{"thinking tags", "<think>hmm maybe spam?</think>\nspam", true, false},
+		{"markdown emphasis", "**spam**", true, false},
+		{"trailing period", "spam.", true, false},
+		{"not spam words", "This is not spam because it engages.", false, false},
+		{"sentence verdict", "This comment is spam.", true, false},
+		{"json true", `{"spam":true,"reason":"promo"}`, true, false},
+		{"json false", `{"spam":false}`, false, false},
+		{"prose thinking then verdict", "The comment is generic.\n\nspam", true, false},
+		{"empty", "   ", false, true},
+		{"garbage", "lorem ipsum dolor sit amet consectetur", false, true},
+	}
+	for _, tc := range cases {
+		spam, _, err := parseCommentSpamResponse(tc.text)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%s: err=%v wantErr=%v", tc.name, err, tc.wantErr)
+		}
+		if err == nil && spam != tc.wantSpam {
+			t.Fatalf("%s: spam=%v want %v", tc.name, spam, tc.wantSpam)
+		}
+	}
+}
+
+func TestSpamRecheckForceRechecksStampedApproved(t *testing.T) {
+	stub := newSpamStubServer(t)
+	store := newMemEntityStore()
+	seedPublishedPost(t, store, "p1", "hello")
+
+	older := time.Now().UTC().Add(-time.Hour)
+	// Cleanly stamped but actually spam: only a forced rescan should catch it.
+	seedComment(t, store, &Comment{ID: "c-clean", PostID: "p1", AuthorName: "Anon", Content: "SPAMMY stamped as ham by a broken check", Status: "approved", CreatedAt: older, SpamCheckedAt: &older})
+
+	adapter := newStoreAdapter(store)
+	if err := adapter.UpdateAISettings(context.Background(), &AISettings{Dumb: stubProviderSettings(stub.srv.URL)}); err != nil {
+		t.Fatalf("save ai settings: %v", err)
+	}
+	h, err := NewHandler(Config{Store: store})
+	if err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+
+	// Without force, a stamped comment is skipped.
+	task := &Task{ID: "t1", TaskType: TaskTypeSpamRecheck, Status: TaskStatusRunning, Payload: `{"reason":"unit test"}`}
+	if err := h.svc.processSpamRecheck(context.Background(), task); err != nil {
+		t.Fatalf("processSpamRecheck: %v", err)
+	}
+	if got := loadComment(t, store, "c-clean"); got.Status != "approved" {
+		t.Fatalf("non-forced rescan touched stamped comment: status=%s", got.Status)
+	}
+
+	// With force, the stamped comment is reclassified and rejected.
+	task = &Task{ID: "t2", TaskType: TaskTypeSpamRecheck, Status: TaskStatusRunning, Payload: `{"reason":"unit test","force":true}`}
+	if err := h.svc.processSpamRecheck(context.Background(), task); err != nil {
+		t.Fatalf("processSpamRecheck force: %v", err)
+	}
+	got := loadComment(t, store, "c-clean")
+	if got.Status != "rejected" {
+		t.Fatalf("forced rescan status = %s want rejected", got.Status)
+	}
+	if got.SpamReason == nil || *got.SpamReason != "flagged as spam" {
+		t.Fatalf("forced rescan reason = %v want %q", got.SpamReason, "flagged as spam")
+	}
+}
+
+func TestAdminSpamRescanQueuesForceTask(t *testing.T) {
+	store := newMemEntityStore()
+	h, err := NewHandler(Config{Store: store})
+	if err != nil {
+		t.Fatalf("handler: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/blog/admin/api/comments/spam-rescan", bytes.NewBufferString(`{"force":true}`))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("spam-rescan status = %d body=%s", rr.Code, rr.Body.String())
+	}
+
+	tasks, err := newStoreAdapter(store).ListRecentTasks(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("list tasks: %v", err)
+	}
+	found := false
+	for _, task := range tasks {
+		if task.TaskType == TaskTypeSpamRecheck && strings.Contains(task.Payload, `"force":true`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected queued spam_recheck task with force=true, got %+v", tasks)
+	}
+}

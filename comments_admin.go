@@ -150,3 +150,23 @@ func (s *service) handleAdminDeleteComment(w http.ResponseWriter, r *http.Reques
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// handleAdminSpamRescan queues a spam re-check task. With {"force": true},
+// every approved comment is reclassified regardless of any earlier spam stamp,
+// which repairs comments that were approved when the AI check was failing.
+func (s *service) handleAdminSpamRescan(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Force bool `json:"force"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	reason := "admin spam rescan"
+	if payload.Force {
+		reason = "admin force spam rescan"
+	}
+	taskID := s.enqueueSpamRecheck(reason, payload.Force)
+	if taskID == "" {
+		http.Error(w, "failed to queue spam rescan", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]interface{}{"task_id": taskID, "force": payload.Force})
+}
